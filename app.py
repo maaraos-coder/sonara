@@ -33,6 +33,7 @@ from academy_access import (
     update_sonara_account,
 )
 from project_store import CloudProjectStore, ProjectStorageError, account_owner
+from project_transfer import project_copy, project_export_requirement
 from iso_design import (
     OCTAVE_EQUIPMENT,
     THIRD_OCTAVE_100_3150,
@@ -9041,10 +9042,10 @@ def trial_limits_status(projects=None):
     }
 
 
-def can_create_project():
+def can_create_project(projects=None):
     if not is_trial_user():
         return True, ""
-    status = trial_limits_status()
+    status = trial_limits_status(projects)
     if status["projects"] >= status["max_projects"]:
         return False, f"Tu plan Trial permite hasta {TRIAL_MAX_PROJECTS} proyectos. Actualiza a Premium para crear proyectos ilimitados."
     return True, ""
@@ -10311,27 +10312,44 @@ def app_proyectos():
             else:
                 st.info("Tu cuenta todavía no tiene proyectos guardados.")
         with import_tab:
-            st.caption("Usa esta opción para incorporar un archivo de respaldo a tu cuenta.")
+            st.caption("Importa un proyecto de SONARA sin reemplazar los datos de tu cuenta.")
             uploaded = st.file_uploader("Abrir desde un archivo JSON de SONARA", type=["json"], key="project_open_json")
-            if st.button("Importar y abrir", disabled=uploaded is None):
+            if uploaded is not None:
                 try:
-                    projects = load_projects()
                     imported_id, imported_project = read_single_project(uploaded.getvalue())
-                    if imported_id in projects and projects[imported_id] != imported_project:
-                        raise ValueError("Ya existe una versión distinta de este proyecto. Abre la versión de tu cuenta desde el selector.")
                 except (ValueError, UnicodeError) as exc:
                     st.error(str(exc))
                 else:
-                    if imported_id not in projects:
-                        allowed, message = can_create_project()
-                        if not allowed:
-                            st.error(message)
-                        else:
-                            projects[imported_id] = imported_project
-                            save_projects(projects)
+                    projects = load_projects()
+                    collision = imported_id in projects and projects[imported_id] != imported_project
+                    if collision:
+                        st.warning("El archivo y tu proyecto guardado tienen el mismo identificador, pero son versiones distintas. Puedes abrir el archivo como copia sin reemplazar el original.")
+                    as_copy = st.checkbox("Importar como copia independiente", key="project_open_as_copy")
+                    copy_name = st.text_input(
+                        "Nombre de la copia (opcional)",
+                        placeholder=f"{imported_project['nombre']} · Copia",
+                        key="project_open_copy_name",
+                    ) if as_copy else ""
+                    if st.button("Importar y abrir", disabled=collision and not as_copy):
+                        if imported_id in projects and not as_copy:
                             open_project(imported_id)
-                    else:
-                        open_project(imported_id)
+                        else:
+                            allowed, message = can_create_project(projects)
+                            if not allowed:
+                                st.error(message)
+                            else:
+                                if as_copy:
+                                    imported_id, imported_project = project_copy(
+                                        imported_project, copy_name.strip() or f"{imported_project['nombre']} · Copia",
+                                        projects, make_project_id,
+                                    )
+                                projects[imported_id] = imported_project
+                                save_projects(projects)
+                                st.session_state["project_metadata_notice"] = (
+                                    "Copia guardada. El proyecto original no se modificó." if as_copy
+                                    else "Proyecto importado y guardado."
+                                )
+                                open_project(imported_id)
 
     if open_col.button("Abrir", use_container_width=True):
         show_open_project()
@@ -10396,6 +10414,24 @@ def app_proyectos():
 
     # 1. Proyecto
     with tab_datos:
+        requirements = {r["id"]: r for r in current.get("requerimientos", []) if r.get("id")}
+        if requirements:
+            with st.expander("Exportar un elemento por separado"):
+                st.caption("Descarga solo el diseño y las soluciones de un elemento, sin borrar ni modificar el proyecto completo.")
+                req_id = st.selectbox(
+                    "Elemento para exportar", list(requirements), index=None,
+                    format_func=lambda key: requirements[key].get("elemento") or key,
+                    key=f"project_export_element_{pid}",
+                )
+                if req_id is not None:
+                    snapshot = project_export_requirement(current, req_id, dict(get_project_options()), make_project_id)
+                    export_id = next(iter(snapshot))
+                    st.download_button(
+                        "Descargar elemento como JSON",
+                        json.dumps(snapshot, ensure_ascii=False, indent=2, default=_json_default),
+                        file_name=f"{export_id}.json", mime="application/json",
+                        key=f"project_export_element_download_{pid}",
+                    )
         col1, col2 = st.columns([0.9, 1.3], gap="large")
         with col1:
             st.markdown("<div class='sonara-card-title'>Datos del proyecto</div>", unsafe_allow_html=True)
